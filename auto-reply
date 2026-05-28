@@ -1,0 +1,126 @@
+import Imap from 'node-imap';
+import { simpleParser } from 'mailparser';
+import nodemailer from 'nodemailer';
+import { SocksProxyAgent } from 'socks-proxy-agent';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const smtpAccounts = JSON.parse(
+  fs.readFileSync(path.join(__dirname, 'smtp-config.json'), 'utf-8')
+);
+
+const links = JSON.parse(
+  fs.readFileSync(path.join(__dirname, 'links.json'), 'utf-8')
+);
+
+const senderNames = JSON.parse(
+  fs.readFileSync(path.join(__dirname, 'senders.json'), 'utf-8')
+);
+
+let linkIndex = 0;
+
+function extractFirstName(email) {
+  const localPart = email.split('@')[0];
+  let name = localPart.replace(/[0-9._-]/g, ' ').trim();
+  if (name.length === 0) name = localPart.replace(/[^a-zA-Z]/g, '');
+  if (name.length === 0) return 'there';
+  const firstName = name.split(' ')[0];
+  return firstName.charAt(0).toUpperCase() + firstName.slice(1).toLowerCase();
+}
+
+async function sendClaimLink(smtpAccount, toEmail, firstName) {
+  const link = links[linkIndex % links.length];
+  const sender = senderNames[linkIndex % senderNames.length];
+  linkIndex++;
+
+  const proxyUrl = smtpAccount.proxy && smtpAccount.proxy !== null
+    ? (smtpAccount.proxy.startsWith('socks5://') ? smtpAccount.proxy : `socks5://${smtpAccount.proxy}`)
+    : null;
+
+  const transporterOptions = {
+    host: smtpAccount.host,
+    port: smtpAccount.port,
+    secure: smtpAccount.secure || false,
+    auth: smtpAccount.auth,
+    name: 'Thunderbird',
+    tls: { rejectUnauthorized: false }
+  };
+
+  if (proxyUrl) {
+    transporterOptions.agent = new SocksProxyAgent(proxyUrl);
+  }
+
+  const transporter = nodemailer.createTransport(transporterOptions);
+
+  const subject = `${firstName}, here's your link`;
+
+  const textBody = `Hi ${firstName},\n\nThanks for your reply! Here's your access link:\n\n${link}\n\nBest,\n${sender}`;
+
+  try {
+    await transporter.sendMail({
+      from: `"${sender}" <${smtpAccount.auth.user}>`,
+      to: toEmail,
+      subject,
+      text: textBody
+    });
+    console.log(`✅ Link sent to ${toEmail}`);
+  } catch (err) {
+    console.error(`❌ Failed:`, err.message);
+  }
+}
+
+function watchInbox(account) {
+  const imapConfig = {
+    user: account.auth.user,
+    password: account.auth.pass,
+    host: 'imap.mail.ru',
+    port: 993,
+    tls: true,
+    tlsOptions: { rejectUnauthorized: false }
+  };
+
+  const imap = new Imap(imapConfig);
+
+  imap.once('ready', () => {
+    console.log(`📬 Watching: ${account.auth.user}`);
+    imap.openBox('INBOX', false, () => {
+      imap.on('mail', () => {
+        const fetch = imap.seq.fetch(`${imap._box.messages.total}:${imap._box.messages.total}`, {
+          bodies: '',
+          struct: true
+        });
+
+        fetch.on('message', (msg) => {
+          msg.on('body', (stream) => {
+            simpleParser(stream, async (err, parsed) => {
+              if (err) return;
+              const fromEmail = parsed.from?.value?.[0]?.address;
+              if (!fromEmail) return;
+              const firstName = extractFirstName(fromEmail);
+              console.log(`📩 Reply from ${fromEmail}`);
+              await sendClaimLink(account, fromEmail, firstName);
+            });
+          });
+        });
+      });
+      console.log(`✅ ${account.auth.user} — waiting`);
+    });
+  });
+
+  imap.once('error', (err) => {
+    console.error(`IMAP error (${account.auth.user}):`, err.message);
+  });
+
+  imap.connect();
+}
+
+console.log(`🚀 Watching ${smtpAccounts.length} accounts...`);
+for (const account of smtpAccounts) {
+  watchInbox(account);
+}
+
+// Keep the process alive
+setInterval(() => {}, 60000);
